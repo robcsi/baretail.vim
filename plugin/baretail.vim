@@ -29,7 +29,6 @@ let s:defaultBGColors = ['white', 'gray', 'magenta', 'cyan', 'purple']
 let s:defaultGBColorCount = len(s:defaultBGColors)
 
 " map of given patterns: stored id=>pattern pairs, where the id helps as 
-highlight pattern names and pattern is the pattern itself
 let s:patternMap = {}
 
 " default Id prefix
@@ -42,9 +41,11 @@ let s:currentId = ''
 function! s:BareTail_ToggleAutoread()
 
   if g:baretail_set_autoread == 1
-    set autoread
+    setlocal autoread
+    let g:baretail_set_autoread = 0
   else
-    set noautoread
+    setlocal noautoread
+    let g:baretail_set_autoread = 1
   endif
 
 endfunction
@@ -98,7 +99,6 @@ function! s:BareTail_HighlightPatterns(patterns)
     "create new map entries
     for s:pattern in a:patterns
       let s:newId = s:BareTail_GenerateNextId()
-      echo s:newId
       let s:patternMap[s:newId] = s:pattern
     endfor
   endif
@@ -127,6 +127,20 @@ function! s:BareTail_Toggle()
 
   endif
 endfunction
+
+" auto groups
+augroup BareTail
+  au!
+  autocmd FileChangedShell * exe "normal! G"
+  autocmd FocusGained * exe "normal! G"
+  autocmd BufReadPost * exe "normal! G"
+  autocmd BufEnter * exe "normal! G"
+
+  autocmd FileChangedShell * checktime
+  autocmd FocusGained * checktime
+  autocmd BufReadPost * checktime
+  autocmd BufEnter * checktime
+augroup end
 
 "The functionality END ++++++++++++++++++++++++++++++++++++++++++++
 
