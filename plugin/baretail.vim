@@ -131,15 +131,20 @@ endfunction
 " auto groups
 augroup BareTail
   au!
-  autocmd FileChangedShell * exe "normal! G"
-  autocmd FocusGained * exe "normal! G"
-  autocmd BufReadPost * exe "normal! G"
-  autocmd BufEnter * exe "normal! G"
+  autocmd FileChangedShell <afile> exe "normal! G"
+  autocmd FocusGained <afile> exe "normal! G"
+  autocmd BufReadPost <afile> exe "normal! G"
+  autocmd BufEnter <afile> exe "normal! G"
 
-  autocmd FileChangedShell * checktime
-  autocmd FocusGained * checktime
-  autocmd BufReadPost * checktime
-  autocmd BufEnter * checktime
+  autocmd FileChangedShell <afile> checktime
+  autocmd FocusGained <afile> checktime
+  autocmd BufReadPost <afile> checktime
+  autocmd BufEnter <afile> checktime
+
+  autocmd FileChangedShell <afile> call s:BareTail_DoHighlighting(s:patternMap)
+  autocmd FocusGained <afile> call s:BareTail_DoHighlighting(s:patternMap)
+  autocmd BufReadPost <afile> call s:BareTail_DoHighlighting(s:patternMap)
+  autocmd BufEnter <afile> call s:BareTail_DoHighlighting(s:patternMap)
 augroup end
 
 "The functionality END ++++++++++++++++++++++++++++++++++++++++++++
