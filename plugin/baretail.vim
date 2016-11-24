@@ -128,6 +128,35 @@ function! s:BareTail_Toggle()
   endif
 endfunction
 
+"timers related functions
+function! s:BareTail_Update()
+    edit
+    normal G
+endfunction
+
+function! BareTail_Tick(timer_id)
+    if exists('b:bareTail_timer_id') && b:bareTail_timer_id == a:timer_id
+        if getfsize(bufname('%')) != b:bareTail_file_size
+            let b:bareTail_file_size = getfsize(bufname('%'))
+            call s:BareTail_Update()
+        endif
+    endif
+endfunction
+
+function! BareTail_Start()
+    let b:bareTail_file_size = getfsize(bufname('%'))
+    let b:bareTail_timer_id = timer_start(1000, 'BareTail_Tick', {'repeat': -1})
+    call s:BareTail_update()
+endfunction
+
+function! BareTail_Stop()
+    if exists('b:bareTail_timer_id')
+        call timer_stop(b:bareTail_timer_id)
+        unlet b:bareTail_timer_id
+        unlet b:bareTail_file_size
+    endif
+endfunction
+
 " auto groups
 augroup BareTail
   au!
