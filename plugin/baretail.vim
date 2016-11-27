@@ -1,9 +1,9 @@
 
 " Vim global plugin for easily highlighting search patterns in files
 " and following the end of the file like BareTail
-" Last Change:  2016 Nov 04	
+" Last Change:  2016 nov 27 
 " Maintainer:	Robert Sarkozi <sarkozi.robert@gmail.com>
-" License:	This file is placed in the public domain.
+" License:	GPL
 " Version:	0.1.0
 
 if exists("g:loaded_baretail")
@@ -13,22 +13,19 @@ let g:loaded_baretail = 0
 
 " options here
 let s:baretail_clearhighlights = 0
-let g:baretail_set_autoread = 1
 
 let s:save_cpo = &cpo
 set cpo&vim
 
 "The functionality BEGIN ++++++++++++++++++++++++++++++++++++++++++
 
-let s:autoreadOldValue = &autoread
-
 " list of default colors
-let s:defaultFGColors = ['red', 'blue', 'green', 'yellow', 'orange']
+let s:defaultFGColors = ['white', 'white', 'white', 'white', 'white', 'white', 'white', 'white', 'white', 'white', 'white', 'white']
 let s:defaultFGColorCount = len(s:defaultFGColors)
-let s:defaultBGColors = ['white', 'gray', 'magenta', 'cyan', 'purple']
+let s:defaultBGColors = ['#a07041', '#4070a1', '#40a071', '#70a041', '#0070e1', '#007021', '#d4a00d', '#06287e', '#5b3675', '#4c8f2f', '#1060a1', '#a0b0c1']                
 let s:defaultGBColorCount = len(s:defaultBGColors)
 
-" map of given patterns: stored id=>pattern pairs, where the id helps as 
+" map of given patterns: stored id=>pattern pairs, where the id helps to uniquely identify a highlight group
 let s:patternMap = {}
 
 " default Id prefix
@@ -36,19 +33,6 @@ let s:idPrefix = 'BareTail_Id_'
 
 "current Id of pattern, generate next starting from this one
 let s:currentId = ''
-
-" BareTail_ToggleAutoread - function to toggle autoread
-function! s:BareTail_ToggleAutoread()
-
-  if g:baretail_set_autoread == 1
-    setlocal autoread
-    let g:baretail_set_autoread = 0
-  else
-    setlocal noautoread
-    let g:baretail_set_autoread = 1
-  endif
-
-endfunction
 
 " BareTail_GenerateNextId - function for generating unique Ids for patterns
 function! s:BareTail_GenerateNextId()
@@ -66,7 +50,7 @@ function! s:BareTail_GenerateNextId()
 endfunction
 
 " BareTail_DoHighlighting - function that does the actual highlighting
-function! s:BareTail_DoHighlighting(patterns)
+function! s:BareTail_DoHighlighting()
   let s:i = 0
   for [s:id, s:pattern] in items(s:patternMap)
 
@@ -94,16 +78,18 @@ function! s:BareTail_HighlightPatterns(patterns)
     let s:baretail_clearhighlights = s:temp
 
     "clear map
-    let s:patternMap = {}
+    "let s:patternMap = {}
 
     "create new map entries
     for s:pattern in a:patterns
-      let s:newId = s:BareTail_GenerateNextId()
-      let s:patternMap[s:newId] = s:pattern
+      if count(s:patternMapValues, s:pattern) == 0
+        let s:newId = s:BareTail_GenerateNextId()
+        let s:patternMap[s:newId] = s:pattern
+      endif
     endfor
   endif
 
-  call s:BareTail_DoHighlighting(s:patternMap)
+  call s:BareTail_DoHighlighting()
 
   let s:baretail_clearhighlights = 1
 
@@ -122,67 +108,52 @@ function! s:BareTail_Toggle()
 
   else
 
-    call s:BareTail_DoHighlighting(s:patternMap)
+    call s:BareTail_DoHighlighting()
     let s:baretail_clearhighlights = 1
 
   endif
 endfunction
 
-"timers related functions
+" timers related functions
 function! s:BareTail_Update()
-    edit
-    normal G
+  pedit!
+  normal G
+  normal zz
 endfunction
 
-function! BareTail_Tick(timer_id)
-    if exists('b:bareTail_timer_id') && b:bareTail_timer_id == a:timer_id
-        if getfsize(bufname('%')) != b:bareTail_file_size
-            let b:bareTail_file_size = getfsize(bufname('%'))
-            call s:BareTail_Update()
-        endif
+" this function needs to be more public than script (s:) scope!
+function! baretail#baretail_tick(timer_id)
+  if exists('b:bareTail_timer_id') && b:bareTail_timer_id == a:timer_id
+    if getfsize(bufname('%')) != b:bareTail_file_size
+      let b:bareTail_file_size = getfsize(bufname('%'))
+      call s:BareTail_Update()
     endif
+  endif
 endfunction
 
-function! BareTail_Start()
-    let b:bareTail_file_size = getfsize(bufname('%'))
-    let b:bareTail_timer_id = timer_start(1000, 'BareTail_Tick', {'repeat': -1})
-    call s:BareTail_update()
+function! s:BareTail_Start()
+  let b:bareTail_file_size = getfsize(bufname('%'))
+  let b:bareTail_timer_id = timer_start(1000, 'baretail#baretail_tick', {'repeat': -1})
+  call s:BareTail_Update()
 endfunction
 
-function! BareTail_Stop()
-    if exists('b:bareTail_timer_id')
-        call timer_stop(b:bareTail_timer_id)
-        unlet b:bareTail_timer_id
-        unlet b:bareTail_file_size
-    endif
+function! s:BareTail_Stop()
+  if exists('b:bareTail_timer_id')
+    call timer_stop(b:bareTail_timer_id)
+    unlet b:bareTail_timer_id
+    unlet b:bareTail_file_size
+  endif
 endfunction
-
-" auto groups
-augroup BareTail
-  au!
-  autocmd FileChangedShell <afile> exe "normal! G"
-  autocmd FocusGained <afile> exe "normal! G"
-  autocmd BufReadPost <afile> exe "normal! G"
-  autocmd BufEnter <afile> exe "normal! G"
-
-  autocmd FileChangedShell <afile> checktime
-  autocmd FocusGained <afile> checktime
-  autocmd BufReadPost <afile> checktime
-  autocmd BufEnter <afile> checktime
-
-  autocmd FileChangedShell <afile> call s:BareTail_DoHighlighting(s:patternMap)
-  autocmd FocusGained <afile> call s:BareTail_DoHighlighting(s:patternMap)
-  autocmd BufReadPost <afile> call s:BareTail_DoHighlighting(s:patternMap)
-  autocmd BufEnter <afile> call s:BareTail_DoHighlighting(s:patternMap)
-augroup end
 
 "The functionality END ++++++++++++++++++++++++++++++++++++++++++++
 
 " adding commands and example mappings
-command! -nargs=* BareTail :call s:BareTail_HighlightPatterns([<f-args>])
+command! -nargs=* BareTailHighlight :call s:BareTail_HighlightPatterns([<f-args>])
 command! -nargs=0 BareTailToggle :call s:BareTail_Toggle()
+command! -nargs=0 BareTailStart :call s:BareTail_Start()
+command! -nargs=0 BareTailStop :call s:BareTail_Stop()
 
-nnoremap <C-m> :BareTail 
+nnoremap <C-m> :BareTailHighlight <C-R><C-W><cr>
 nnoremap <silent> <C-n> :BareTailToggle<cr>
 
 let &cpo = s:save_cpo
