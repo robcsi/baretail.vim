@@ -17,7 +17,7 @@ let s:baretail_clearhighlights = 0
 let s:save_cpo = &cpo
 set cpo&vim
 
-"The functionality BEGIN ++++++++++++++++++++++++++++++++++++++++++
+"The functionality - BEGIN
 
 " list of default colors
 let s:defaultFGColors = ['white', 'white', 'white', 'white', 'white', 'white', 'white', 'white', 'white', 'white', 'white', 'white']
@@ -114,13 +114,15 @@ function! s:BareTail_Toggle()
   endif
 endfunction
 
-" timers related functions
+" BareTail_Update - function to show current file in preview window,
+" go to its end and center it
 function! s:BareTail_Update()
   pedit!
   normal G
   normal zz
 endfunction
 
+" baretail_tick - the function executed by the timer
 " this function needs to be more public than script (s:) scope!
 function! baretail#baretail_tick(timer_id)
   if exists('b:bareTail_timer_id') && b:bareTail_timer_id == a:timer_id
@@ -131,12 +133,14 @@ function! baretail#baretail_tick(timer_id)
   endif
 endfunction
 
+" BareTail_Start - function that starts watching the current file
 function! s:BareTail_Start()
   let b:bareTail_file_size = getfsize(bufname('%'))
   let b:bareTail_timer_id = timer_start(1000, 'baretail#baretail_tick', {'repeat': -1})
   call s:BareTail_Update()
 endfunction
 
+" BareTail_Stop - function to stop what Start started
 function! s:BareTail_Stop()
   if exists('b:bareTail_timer_id')
     call timer_stop(b:bareTail_timer_id)
@@ -145,7 +149,7 @@ function! s:BareTail_Stop()
   endif
 endfunction
 
-"The functionality END ++++++++++++++++++++++++++++++++++++++++++++
+"The functionality - END
 
 " adding commands and example mappings
 command! -nargs=* BareTailHighlight :call s:BareTail_HighlightPatterns([<f-args>])
