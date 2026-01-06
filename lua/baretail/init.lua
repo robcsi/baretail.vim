@@ -313,6 +313,17 @@ function M.load_patterns()
   M._persisted_patterns = data
 end
 
+function M.delete_persistence()
+  local path = M.config.persist_path
+  if vim.uv.fs_stat(path) then
+    os.remove(path)
+    M._persisted_patterns = nil
+    notify("Deleted " .. path)
+  else
+    notify("No persistence file found", vim.log.levels.WARN)
+  end
+end
+
 ---@param bufnr integer
 local function apply_persisted_patterns(bufnr)
   if not M._persisted_patterns then
@@ -592,6 +603,10 @@ local function create_commands()
   vim.api.nvim_create_user_command("BareTailFocus", function()
     M.focus_tail()
   end, { desc = "Focus tail window" })
+
+  vim.api.nvim_create_user_command("BareTailDeletePersistence", function()
+    M.delete_persistence()
+  end, { desc = "Delete persistence file" })
 end
 
 -- Keymaps
