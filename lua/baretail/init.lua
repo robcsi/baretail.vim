@@ -355,7 +355,7 @@ local function create_float(bufnr)
   vim.bo[float_buf].bufhidden = "wipe"
   vim.bo[float_buf].filetype = vim.bo[bufnr].filetype
 
-  local float_win = vim.api.nvim_open_win(float_buf, false, {
+  local float_win = vim.api.nvim_open_win(float_buf, true, {
     relative = "editor",
     width = win_w,
     height = win_h,
@@ -365,10 +365,20 @@ local function create_float(bufnr)
     border = M.config.float_border,
     title = " Tail: " .. vim.fs.basename(file) .. " ",
     title_pos = "center",
+    focusable = true,
   })
 
   vim.wo[float_win].wrap = false
   vim.wo[float_win].cursorline = true
+
+  -- Keymaps for float buffer
+  vim.keymap.set("n", "q", function()
+    M.stop_tail(bufnr)
+  end, { buffer = float_buf, desc = "Close tail window" })
+
+  vim.keymap.set("n", "<Esc>", function()
+    vim.api.nvim_set_current_win(vim.fn.win_getid(vim.fn.winnr("#")))
+  end, { buffer = float_buf, desc = "Return to previous window" })
 
   return float_win, float_buf
 end
@@ -507,6 +517,17 @@ function M.is_tailing(bufnr)
 end
 
 ---@param bufnr? integer
+function M.focus_tail(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local state = buf_states[bufnr]
+  if state and state.float_win and vim.api.nvim_win_is_valid(state.float_win) then
+    vim.api.nvim_set_current_win(state.float_win)
+  else
+    notify("No tail window open", vim.log.levels.WARN)
+  end
+end
+
+---@param bufnr? integer
 ---@return table
 function M.get_state(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
@@ -567,6 +588,10 @@ local function create_commands()
   vim.api.nvim_create_user_command("BareTailStop", function()
     M.stop_tail()
   end, { desc = "Stop tailing" })
+
+  vim.api.nvim_create_user_command("BareTailFocus", function()
+    M.focus_tail()
+  end, { desc = "Focus tail window" })
 end
 
 -- Keymaps
