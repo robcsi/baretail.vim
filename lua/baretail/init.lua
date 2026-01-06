@@ -363,7 +363,7 @@ local function create_float(bufnr)
     col = col,
     style = "minimal",
     border = M.config.float_border,
-    title = " Tail: " .. vim.fs.basename(file) .. " ",
+    title = " BareTail: " .. vim.fs.basename(file) .. " ",
     title_pos = "center",
     focusable = true,
   })
