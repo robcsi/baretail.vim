@@ -3,67 +3,68 @@
 
 local M = {}
 
+---@class BareTailPattern
+---@field pattern string The regex pattern
+---@field hl_group string Highlight group name
+---@field color? string Custom background color
+
 ---@class BareTailConfig
----@field poll_interval? integer Polling interval in ms (default: 1000)
----@field fg_colors? string[] Foreground colors for highlights
----@field bg_colors? string[] Background colors for highlights
+---@field float_width? number Float window width (0-1 for %, >1 for cols)
+---@field float_height? number Float window height (0-1 for %, >1 for rows)
+---@field float_border? string|string[] Border style
+---@field colors? string[] Background colors for auto-assignment
 ---@field keys? BareTailKeys|false Keymaps config, false to disable
 ---@field notify? boolean Show notifications (default: true)
+---@field persist? boolean Persist patterns across sessions (default: false)
+---@field persist_path? string Path for persistence file
 
 ---@class BareTailKeys
 ---@field highlight? string Key to highlight word under cursor
+---@field remove? string Key to remove word under cursor from highlights
 ---@field toggle? string Key to toggle highlighting
+---@field tail? string Key to toggle tailing current file
 
 ---@type BareTailConfig
 local defaults = {
-  poll_interval = 1000,
-  fg_colors = {
-    "white", "white", "white", "white", "white", "white",
-    "white", "white", "white", "white", "white", "white",
-  },
-  bg_colors = {
-    "#a07041", "#4070a1", "#40a071", "#70a041", "#0070e1", "#007021",
-    "#d4a00d", "#06287e", "#5b3675", "#4c8f2f", "#1060a1", "#a0b0c1",
+  float_width = 0.8,
+  float_height = 0.4,
+  float_border = "rounded",
+  colors = {
+    -- Semantic colors with good contrast
+    "#a07041", "#4070a1", "#40a071", "#70a041",
+    "#0070e1", "#007021", "#d4a00d", "#06287e",
+    "#5b3675", "#4c8f2f", "#1060a1", "#a0b0c1",
   },
   keys = {
     highlight = "<C-m>",
+    remove = "<C-S-m>",
     toggle = "<C-n>",
+    tail = "<leader>bt",
   },
   notify = true,
+  persist = false,
+  persist_path = vim.fn.stdpath("data") .. "/baretail_patterns.json",
 }
 
 ---@type BareTailConfig
 M.config = vim.deepcopy(defaults)
 
----@class BareTailState
----@field patterns table<string, string> id => pattern mapping
----@field match_ids table<integer, integer[]> winid => match_id list
----@field highlights_enabled boolean
----@field current_id integer
----@field timer uv_timer_t|nil
----@field file_size integer|nil
----@field watched_file string|nil
----@field watched_bufnr integer|nil
----@field setup_done boolean
+-- Global state
+local ns = vim.api.nvim_create_namespace("baretail")
+local setup_done = false
+local pattern_id = 0
 
----@type BareTailState
-local state = {
-  patterns = {},
-  match_ids = {},
-  highlights_enabled = false,
-  current_id = 0,
-  timer = nil,
-  file_size = nil,
-  watched_file = nil,
-  watched_bufnr = nil,
-  setup_done = false,
-}
+---@class BareTailBufferState
+---@field patterns table<string, BareTailPattern> pattern_text => pattern info
+---@field enabled boolean
+---@field watcher uv_fs_event_t|nil
+---@field float_win integer|nil
+---@field float_buf integer|nil
 
----@return string
-local function generate_id()
-  state.current_id = state.current_id + 1
-  return "BareTailHl" .. state.current_id
-end
+---@type table<integer, BareTailBufferState>
+local buf_states = {}
+
+-- Helpers
 
 ---@param msg string
 ---@param level? integer
@@ -73,277 +74,502 @@ local function notify(msg, level)
   end
 end
 
----@param path string
----@return integer|nil size in bytes, nil if file doesn't exist
-local function get_file_size(path)
-  local stat = vim.uv.fs_stat(path)
-  return stat and stat.size or nil
+---@param color string hex color
+---@return string "black" or "white"
+local function contrast_fg(color)
+  local hex = color:gsub("#", "")
+  local r = tonumber(hex:sub(1, 2), 16) or 0
+  local g = tonumber(hex:sub(3, 4), 16) or 0
+  local b = tonumber(hex:sub(5, 6), 16) or 0
+  -- Relative luminance
+  local luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+  return luminance > 0.5 and "black" or "white"
 end
 
----@param winid integer
-local function clear_window_matches(winid)
-  if not vim.api.nvim_win_is_valid(winid) then
-    state.match_ids[winid] = nil
+---@param bufnr integer
+---@return BareTailBufferState
+local function get_buf_state(bufnr)
+  if not buf_states[bufnr] then
+    buf_states[bufnr] = {
+      patterns = {},
+      enabled = true,
+      watcher = nil,
+      float_win = nil,
+      float_buf = nil,
+    }
+  end
+  return buf_states[bufnr]
+end
+
+---@return string
+local function next_hl_group()
+  pattern_id = pattern_id + 1
+  return "BareTailHl" .. pattern_id
+end
+
+---@param bufnr integer
+---@return string
+local function next_color(bufnr)
+  local state = get_buf_state(bufnr)
+  local count = vim.tbl_count(state.patterns)
+  local idx = (count % #M.config.colors) + 1
+  return M.config.colors[idx]
+end
+
+-- Extmark-based highlighting
+
+---@param bufnr integer
+local function clear_extmarks(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
+end
+
+---@param bufnr integer
+local function apply_extmarks(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
 
-  local ids = state.match_ids[winid]
-  if not ids then
+  local state = get_buf_state(bufnr)
+  if not state.enabled or vim.tbl_isempty(state.patterns) then
     return
   end
 
-  vim.api.nvim_win_call(winid, function()
-    for _, id in ipairs(ids) do
-      pcall(vim.fn.matchdelete, id)
-    end
-  end)
-  state.match_ids[winid] = nil
-end
+  clear_extmarks(bufnr)
 
-local function clear_all_matches()
-  for winid in pairs(state.match_ids) do
-    clear_window_matches(winid)
-  end
-  state.match_ids = {}
-end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
 
----@param winid integer
-local function apply_highlights_to_window(winid)
-  if not vim.api.nvim_win_is_valid(winid) then
-    return
-  end
+  for _, pat_info in pairs(state.patterns) do
+    -- Ensure highlight group exists
+    local bg = pat_info.color or M.config.colors[1]
+    vim.api.nvim_set_hl(0, pat_info.hl_group, {
+      fg = contrast_fg(bg),
+      bg = bg,
+      bold = true,
+    })
 
-  clear_window_matches(winid)
-
-  if vim.tbl_isempty(state.patterns) then
-    return
-  end
-
-  local ids = {}
-  local i = 0
-
-  vim.api.nvim_win_call(winid, function()
-    for hl_group, pattern in pairs(state.patterns) do
-      local fg_idx = (i % #M.config.fg_colors) + 1
-      local bg_idx = (i % #M.config.bg_colors) + 1
-
-      -- Create highlight group
-      vim.api.nvim_set_hl(0, hl_group, {
-        fg = M.config.fg_colors[fg_idx],
-        bg = M.config.bg_colors[bg_idx],
-      })
-
-      -- Add match (matchadd is window-local)
-      local ok, match_id = pcall(vim.fn.matchadd, hl_group, pattern)
-      if ok and match_id >= 0 then
-        table.insert(ids, match_id)
-      end
-      i = i + 1
-    end
-  end)
-
-  state.match_ids[winid] = ids
-end
-
-local function apply_highlights_to_all_windows()
-  for _, winid in ipairs(vim.api.nvim_list_wins()) do
-    apply_highlights_to_window(winid)
-  end
-end
-
----@param patterns string|string[]
-function M.highlight(patterns)
-  if type(patterns) == "string" then
-    patterns = { patterns }
-  end
-
-  vim.validate({ patterns = { patterns, "table" } })
-
-  local current_patterns = vim.tbl_values(state.patterns)
-
-  for _, pattern in ipairs(patterns) do
-    if type(pattern) == "string" and pattern ~= "" then
-      if not vim.tbl_contains(current_patterns, pattern) then
-        local id = generate_id()
-        state.patterns[id] = pattern
+    -- Find matches and add extmarks
+    for lnum, line in ipairs(lines) do
+      local start_idx = 1
+      while true do
+        local s, e = line:find(pat_info.pattern, start_idx)
+        if not s then
+          break
+        end
+        pcall(vim.api.nvim_buf_set_extmark, bufnr, ns, lnum - 1, s - 1, {
+          end_col = e,
+          hl_group = pat_info.hl_group,
+          priority = 1000,
+        })
+        start_idx = e + 1
       end
     end
   end
-
-  apply_highlights_to_all_windows()
-  state.highlights_enabled = true
 end
 
-function M.toggle()
+-- Pattern management
+
+---@param bufnr? integer
+---@param pattern string
+---@param color? string
+function M.highlight(bufnr, pattern, color)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+
+  if type(pattern) ~= "string" or pattern == "" then
+    return
+  end
+
+  local state = get_buf_state(bufnr)
+
+  -- Already exists?
+  if state.patterns[pattern] then
+    return
+  end
+
+  local hl_group = next_hl_group()
+  local bg = color or next_color(bufnr)
+
+  state.patterns[pattern] = {
+    pattern = pattern,
+    hl_group = hl_group,
+    color = bg,
+  }
+
+  apply_extmarks(bufnr)
+
+  if M.config.persist then
+    M.save_patterns()
+  end
+end
+
+---@param bufnr? integer
+---@param pattern string
+function M.remove(bufnr, pattern)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local state = get_buf_state(bufnr)
+
+  local pat_info = state.patterns[pattern]
+  if not pat_info then
+    notify("Pattern not found: " .. pattern, vim.log.levels.WARN)
+    return
+  end
+
+  -- Clear highlight group
+  vim.api.nvim_set_hl(0, pat_info.hl_group, {})
+  state.patterns[pattern] = nil
+
+  apply_extmarks(bufnr)
+
+  if M.config.persist then
+    M.save_patterns()
+  end
+end
+
+---@param bufnr? integer
+function M.toggle(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local state = get_buf_state(bufnr)
+
   if vim.tbl_isempty(state.patterns) then
     notify("No patterns to toggle")
     return
   end
 
-  if state.highlights_enabled then
-    clear_all_matches()
-    state.highlights_enabled = false
+  state.enabled = not state.enabled
+
+  if state.enabled then
+    apply_extmarks(bufnr)
   else
-    apply_highlights_to_all_windows()
-    state.highlights_enabled = true
+    clear_extmarks(bufnr)
   end
 end
 
-local function update_preview()
-  local file = state.watched_file
-  if not file then
-    return
+---@param bufnr? integer
+function M.clear(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local state = get_buf_state(bufnr)
+
+  for _, pat_info in pairs(state.patterns) do
+    vim.api.nvim_set_hl(0, pat_info.hl_group, {})
   end
 
-  -- Reload buffer if it exists
-  local bufnr = state.watched_bufnr
-  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
-    vim.api.nvim_buf_call(bufnr, function()
-      vim.cmd.edit({ bang = true })
-    end)
+  state.patterns = {}
+  clear_extmarks(bufnr)
+
+  if M.config.persist then
+    M.save_patterns()
   end
+end
 
-  -- Open in preview window
-  vim.cmd.pedit(vim.fn.fnameescape(file))
+---@param bufnr? integer
+---@return string[]
+function M.list(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local state = get_buf_state(bufnr)
+  return vim.tbl_keys(state.patterns)
+end
 
-  -- Navigate to end in preview window
-  for _, winid in ipairs(vim.api.nvim_list_wins()) do
-    if vim.api.nvim_win_is_valid(winid) then
-      local ok, is_preview = pcall(vim.api.nvim_get_option_value, "previewwindow", { win = winid })
-      if ok and is_preview then
-        vim.api.nvim_win_call(winid, function()
-          vim.cmd.normal({ "G", bang = true })
-          vim.cmd.normal({ "zz", bang = true })
-        end)
-        -- Apply highlights to preview window
-        if state.highlights_enabled then
-          apply_highlights_to_window(winid)
+-- Persistence
+
+function M.save_patterns()
+  local data = {}
+  for bufnr, state in pairs(buf_states) do
+    if vim.api.nvim_buf_is_valid(bufnr) then
+      local file = vim.api.nvim_buf_get_name(bufnr)
+      if file ~= "" and not vim.tbl_isempty(state.patterns) then
+        data[file] = {}
+        for pattern, info in pairs(state.patterns) do
+          table.insert(data[file], { pattern = pattern, color = info.color })
         end
-        break
       end
     end
   end
-end
 
-local function on_timer()
-  local file = state.watched_file
-  if not file then
-    return
-  end
-
-  local size = get_file_size(file)
-  if not size then
-    notify("Watched file no longer exists", vim.log.levels.WARN)
-    M.stop()
-    return
-  end
-
-  if size ~= state.file_size then
-    state.file_size = size
-    update_preview()
+  local json = vim.json.encode(data)
+  local f = io.open(M.config.persist_path, "w")
+  if f then
+    f:write(json)
+    f:close()
   end
 end
 
-function M.start()
-  local bufnr = vim.api.nvim_get_current_buf()
+function M.load_patterns()
+  local f = io.open(M.config.persist_path, "r")
+  if not f then
+    return
+  end
+
+  local content = f:read("*a")
+  f:close()
+
+  local ok, data = pcall(vim.json.decode, content)
+  if not ok or type(data) ~= "table" then
+    return
+  end
+
+  -- Store for later application when buffers are opened
+  M._persisted_patterns = data
+end
+
+---@param bufnr integer
+local function apply_persisted_patterns(bufnr)
+  if not M._persisted_patterns then
+    return
+  end
+
+  local file = vim.api.nvim_buf_get_name(bufnr)
+  local patterns = M._persisted_patterns[file]
+  if not patterns then
+    return
+  end
+
+  for _, p in ipairs(patterns) do
+    M.highlight(bufnr, p.pattern, p.color)
+  end
+end
+
+-- Floating window tail
+
+---@param bufnr integer
+---@return integer win, integer buf
+local function create_float(bufnr)
+  local width = M.config.float_width
+  local height = M.config.float_height
+
+  local screen_w = vim.o.columns
+  local screen_h = vim.o.lines
+
+  local win_w = width <= 1 and math.floor(screen_w * width) or width
+  local win_h = height <= 1 and math.floor(screen_h * height) or height
+
+  local row = screen_h - win_h - 3
+  local col = math.floor((screen_w - win_w) / 2)
+
+  local file = vim.api.nvim_buf_get_name(bufnr)
+  local float_buf = vim.api.nvim_create_buf(false, true)
+
+  vim.api.nvim_buf_set_name(float_buf, "baretail://" .. vim.fs.basename(file))
+  vim.bo[float_buf].buftype = "nofile"
+  vim.bo[float_buf].bufhidden = "wipe"
+  vim.bo[float_buf].filetype = vim.bo[bufnr].filetype
+
+  local float_win = vim.api.nvim_open_win(float_buf, false, {
+    relative = "editor",
+    width = win_w,
+    height = win_h,
+    row = row,
+    col = col,
+    style = "minimal",
+    border = M.config.float_border,
+    title = " Tail: " .. vim.fs.basename(file) .. " ",
+    title_pos = "center",
+  })
+
+  vim.wo[float_win].wrap = false
+  vim.wo[float_win].cursorline = true
+
+  return float_win, float_buf
+end
+
+---@param bufnr integer
+local function update_float(bufnr)
+  local state = get_buf_state(bufnr)
+  if not state.float_win or not vim.api.nvim_win_is_valid(state.float_win) then
+    return
+  end
+
+  local file = vim.api.nvim_buf_get_name(bufnr)
+  local lines = vim.fn.readfile(file)
+
+  if state.float_buf and vim.api.nvim_buf_is_valid(state.float_buf) then
+    vim.api.nvim_buf_set_lines(state.float_buf, 0, -1, false, lines)
+
+    -- Apply patterns to float buffer
+    if state.enabled and not vim.tbl_isempty(state.patterns) then
+      vim.api.nvim_buf_clear_namespace(state.float_buf, ns, 0, -1)
+      for _, pat_info in pairs(state.patterns) do
+        for lnum, line in ipairs(lines) do
+          local start_idx = 1
+          while true do
+            local s, e = line:find(pat_info.pattern, start_idx)
+            if not s then
+              break
+            end
+            pcall(vim.api.nvim_buf_set_extmark, state.float_buf, ns, lnum - 1, s - 1, {
+              end_col = e,
+              hl_group = pat_info.hl_group,
+              priority = 1000,
+            })
+            start_idx = e + 1
+          end
+        end
+      end
+    end
+
+    -- Scroll to bottom
+    local line_count = vim.api.nvim_buf_line_count(state.float_buf)
+    vim.api.nvim_win_set_cursor(state.float_win, { line_count, 0 })
+  end
+end
+
+-- File watching with fs_event
+
+---@param bufnr integer
+local function start_watcher(bufnr)
+  local state = get_buf_state(bufnr)
   local file = vim.api.nvim_buf_get_name(bufnr)
 
   if file == "" then
-    notify("No file in current buffer", vim.log.levels.WARN)
+    notify("No file in buffer", vim.log.levels.WARN)
     return
   end
 
-  -- Stop existing watch
-  if state.timer then
-    M.stop()
+  -- Stop existing watcher
+  if state.watcher then
+    state.watcher:stop()
+    state.watcher = nil
   end
 
-  local size = get_file_size(file)
-  if not size then
-    notify("Cannot read file", vim.log.levels.ERROR)
-    return
-  end
+  -- Create float
+  state.float_win, state.float_buf = create_float(bufnr)
+  update_float(bufnr)
 
-  state.watched_file = file
-  state.watched_bufnr = bufnr
-  state.file_size = size
+  -- Start fs_event watcher
+  state.watcher = vim.uv.new_fs_event()
+  local flags = { watch_entry = false, stat = false, recursive = false }
 
-  state.timer = vim.uv.new_timer()
-  state.timer:start(0, M.config.poll_interval, vim.schedule_wrap(on_timer))
+  state.watcher:start(file, flags, vim.schedule_wrap(function(err, _, events)
+    if err then
+      notify("Watch error: " .. err, vim.log.levels.ERROR)
+      M.stop_tail(bufnr)
+      return
+    end
 
-  update_preview()
+    if events and (events.change or events.rename) then
+      -- Check if file still exists
+      if not vim.uv.fs_stat(file) then
+        notify("File deleted: " .. vim.fs.basename(file), vim.log.levels.WARN)
+        M.stop_tail(bufnr)
+        return
+      end
+      update_float(bufnr)
+    end
+  end))
 
-  local basename = vim.fs.basename(file)
-  notify("Started watching " .. basename)
+  notify("Tailing " .. vim.fs.basename(file))
 end
 
-function M.stop()
-  if not state.timer then
-    return
-  end
-
-  state.timer:stop()
-  state.timer:close()
-  state.timer = nil
-  state.file_size = nil
-
-  local basename = state.watched_file and vim.fs.basename(state.watched_file) or "file"
-  state.watched_file = nil
-  state.watched_bufnr = nil
-
-  notify("Stopped watching " .. basename)
+---@param bufnr? integer
+function M.start_tail(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  start_watcher(bufnr)
 end
 
+---@param bufnr? integer
+function M.stop_tail(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local state = get_buf_state(bufnr)
+
+  if state.watcher then
+    state.watcher:stop()
+    state.watcher = nil
+  end
+
+  if state.float_win and vim.api.nvim_win_is_valid(state.float_win) then
+    vim.api.nvim_win_close(state.float_win, true)
+  end
+  state.float_win = nil
+  state.float_buf = nil
+
+  notify("Stopped tailing")
+end
+
+---@param bufnr? integer
+function M.toggle_tail(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local state = get_buf_state(bufnr)
+
+  if state.watcher then
+    M.stop_tail(bufnr)
+  else
+    M.start_tail(bufnr)
+  end
+end
+
+---@param bufnr? integer
 ---@return boolean
-function M.is_watching()
-  return state.timer ~= nil
+function M.is_tailing(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local state = buf_states[bufnr]
+  return state ~= nil and state.watcher ~= nil
 end
 
-function M.clear()
-  clear_all_matches()
-  -- Clear highlight groups
-  for hl_group in pairs(state.patterns) do
-    vim.api.nvim_set_hl(0, hl_group, {})
-  end
-  state.patterns = {}
-  state.highlights_enabled = false
-  state.current_id = 0
-end
-
+---@param bufnr? integer
 ---@return table
-function M.get_state()
-  return vim.deepcopy({
-    patterns = state.patterns,
-    highlights_enabled = state.highlights_enabled,
-    timer_active = state.timer ~= nil,
-    watched_file = state.watched_file,
-  })
+function M.get_state(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local state = buf_states[bufnr]
+  if not state then
+    return { patterns = {}, enabled = false, tailing = false }
+  end
+  return {
+    patterns = vim.tbl_keys(state.patterns),
+    enabled = state.enabled,
+    tailing = state.watcher ~= nil,
+  }
 end
+
+-- Commands
 
 local function create_commands()
   vim.api.nvim_create_user_command("BareTailHighlight", function(opts)
-    M.highlight(opts.fargs)
+    for _, pattern in ipairs(opts.fargs) do
+      M.highlight(nil, pattern)
+    end
   end, {
     nargs = "+",
-    desc = "Highlight patterns in buffer",
+    desc = "Add highlight patterns",
   })
 
-  vim.api.nvim_create_user_command("BareTailToggle", M.toggle, {
-    desc = "Toggle BareTail highlighting",
+  vim.api.nvim_create_user_command("BareTailRemove", function(opts)
+    M.remove(nil, opts.args)
+  end, {
+    nargs = 1,
+    desc = "Remove a highlight pattern",
+    complete = function()
+      return M.list()
+    end,
   })
 
-  vim.api.nvim_create_user_command("BareTailStart", M.start, {
-    desc = "Start watching current file",
-  })
+  vim.api.nvim_create_user_command("BareTailToggle", function()
+    M.toggle()
+  end, { desc = "Toggle highlighting" })
 
-  vim.api.nvim_create_user_command("BareTailStop", M.stop, {
-    desc = "Stop watching file",
-  })
+  vim.api.nvim_create_user_command("BareTailClear", function()
+    M.clear()
+  end, { desc = "Clear all patterns" })
 
-  vim.api.nvim_create_user_command("BareTailClear", M.clear, {
-    desc = "Clear all BareTail patterns",
-  })
+  vim.api.nvim_create_user_command("BareTailList", function()
+    local patterns = M.list()
+    if #patterns == 0 then
+      notify("No patterns")
+    else
+      notify("Patterns: " .. table.concat(patterns, ", "))
+    end
+  end, { desc = "List all patterns" })
+
+  vim.api.nvim_create_user_command("BareTailStart", function()
+    M.start_tail()
+  end, { desc = "Start tailing current file" })
+
+  vim.api.nvim_create_user_command("BareTailStop", function()
+    M.stop_tail()
+  end, { desc = "Stop tailing" })
 end
+
+-- Keymaps
 
 local function create_keymaps()
   local keys = M.config.keys
@@ -355,9 +581,18 @@ local function create_keymaps()
     vim.keymap.set("n", keys.highlight, function()
       local word = vim.fn.expand("<cword>")
       if word ~= "" then
-        M.highlight(word)
+        M.highlight(nil, word)
       end
     end, { desc = "BareTail: Highlight word under cursor" })
+  end
+
+  if keys.remove then
+    vim.keymap.set("n", keys.remove, function()
+      local word = vim.fn.expand("<cword>")
+      if word ~= "" then
+        M.remove(nil, word)
+      end
+    end, { desc = "BareTail: Remove word from highlights" })
   end
 
   if keys.toggle then
@@ -366,31 +601,53 @@ local function create_keymaps()
       desc = "BareTail: Toggle highlighting",
     })
   end
+
+  if keys.tail then
+    vim.keymap.set("n", keys.tail, M.toggle_tail, {
+      silent = true,
+      desc = "BareTail: Toggle tailing",
+    })
+  end
 end
+
+-- Autocmds
 
 local function create_autocmds()
   local group = vim.api.nvim_create_augroup("BareTail", { clear = true })
 
-  -- Apply highlights to new windows
-  vim.api.nvim_create_autocmd("WinNew", {
+  -- Re-apply extmarks after buffer changes
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     group = group,
-    callback = function()
-      if state.highlights_enabled and not vim.tbl_isempty(state.patterns) then
+    callback = function(ev)
+      local state = buf_states[ev.buf]
+      if state and state.enabled and not vim.tbl_isempty(state.patterns) then
         vim.schedule(function()
-          local winid = vim.api.nvim_get_current_win()
-          apply_highlights_to_window(winid)
+          apply_extmarks(ev.buf)
         end)
       end
     end,
   })
 
-  -- Clean up when windows close
-  vim.api.nvim_create_autocmd("WinClosed", {
+  -- Apply persisted patterns when buffer is read
+  vim.api.nvim_create_autocmd("BufReadPost", {
     group = group,
     callback = function(ev)
-      local winid = tonumber(ev.match)
-      if winid then
-        state.match_ids[winid] = nil
+      if M.config.persist then
+        apply_persisted_patterns(ev.buf)
+      end
+    end,
+  })
+
+  -- Cleanup on buffer delete
+  vim.api.nvim_create_autocmd("BufDelete", {
+    group = group,
+    callback = function(ev)
+      local state = buf_states[ev.buf]
+      if state then
+        if state.watcher then
+          state.watcher:stop()
+        end
+        buf_states[ev.buf] = nil
       end
     end,
   })
@@ -398,7 +655,7 @@ end
 
 ---@param opts? BareTailConfig
 function M.setup(opts)
-  if state.setup_done then
+  if setup_done then
     return
   end
 
@@ -408,8 +665,12 @@ function M.setup(opts)
   create_keymaps()
   create_autocmds()
 
+  if M.config.persist then
+    M.load_patterns()
+  end
+
   vim.g.baretail_configured = true
-  state.setup_done = true
+  setup_done = true
 end
 
 return M
