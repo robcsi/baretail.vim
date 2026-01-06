@@ -157,4 +157,4 @@ echo "ERROR: Connection failed" >> /tmp/test.log
 
 ## License
 
-GPL
+MIT
